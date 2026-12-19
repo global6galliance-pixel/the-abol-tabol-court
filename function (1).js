@@ -290,6 +290,7 @@
     voiceOn: true,
     bengaliVoice: true,
     selectedVoiceURI: "AUTO",
+    masterVolume: 0.65,
     isSpeaking: false,
     speakingSpeaker: null,
     speakingLine: "",
@@ -335,17 +336,164 @@
     musicStep: 0,
     gibberishTimer: null,
     gibberishNonce: 0,
+    masterGain: null,
+    effectGain: null,
+    convolver: null,
+    activeEffectNodes: [],
+    effectActive: false,
+    noiseBuffer: null,
+    effectEndTimer: null,
+    drumEndTimer: null,
+    lastEffectName: "",
+    lastEffectTime: 0,
+    effectCooldownTimer: null,
 
     ensureContext: function () {
       try {
         var AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) return null;
         if (!this.ctx) this.ctx = new AudioCtx();
+        if (!this.masterGain) {
+          this.masterGain = this.ctx.createGain();
+          this.masterGain.gain.setValueAtTime(state.masterVolume, this.ctx.currentTime);
+          this.masterGain.connect(this.ctx.destination);
+        }
+        if (this.masterGain) this.masterGain.gain.setTargetAtTime(state.muted ? 0.0001 : state.masterVolume, this.ctx.currentTime, 0.03);
         if (this.ctx.state === "suspended" && typeof this.ctx.resume === "function") {
           this.ctx.resume().catch(function () {});
         }
         return this.ctx;
       } catch (e) { return null; }
+    },
+
+    setVolume: function (value) {
+      var parsed = parseFloat(value);
+      if (!isFinite(parsed)) return;
+      state.masterVolume = Math.max(0, Math.min(1, parsed));
+      if (this.ctx && this.masterGain) {
+        try {
+          this.masterGain.gain.setTargetAtTime(state.muted ? 0.0001 : state.masterVolume, this.ctx.currentTime, 0.03);
+        } catch (e) {}
+      }
+    },
+
+    ensureEffectBus: function (ctx) {
+      if (!this.effectGain) {
+        this.effectGain = ctx.createGain();
+        this.effectGain.gain.setValueAtTime(0.9, ctx.currentTime);
+        this.effectGain.connect(this.masterGain || ctx.destination);
+      }
+      if (!this.convolver) {
+        try {
+          this.convolver = ctx.createConvolver();
+          var length = Math.floor(ctx.sampleRate * 0.22);
+          var impulse = ctx.createBuffer(2, length, ctx.sampleRate);
+          for (var channel = 0; channel < 2; channel++) {
+            var data = impulse.getChannelData(channel);
+            for (var i = 0; i < length; i++) {
+              data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 3.2);
+            }
+          }
+          this.convolver.buffer = impulse;
+          var wet = ctx.createGain();
+          wet.gain.setValueAtTime(0.16, ctx.currentTime);
+          this.convolver.connect(wet);
+          wet.connect(this.effectGain);
+        } catch (e) { this.convolver = null; }
+      }
+      return this.effectGain;
+    },
+
+    createNoiseBuffer: function (duration) {
+      var ctx = this.ensureContext();
+      if (!ctx) return null;
+      var length = Math.max(1, Math.floor(ctx.sampleRate * duration));
+      var buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+      var data = buffer.getChannelData(0);
+      var last = 0;
+      for (var i = 0; i < length; i++) {
+        var white = Math.random() * 2 - 1;
+        last = (last + 0.02 * white) / 1.02;
+        data[i] = white * 0.72 + last * 0.28;
+      }
+      return buffer;
+    },
+
+    registerEffectNode: function (node) {
+      if (!node) return;
+      this.activeEffectNodes.push(node);
+    },
+
+    stopEffects: function () {
+      for (var i = 0; i < this.activeEffectNodes.length; i++) {
+        try { this.activeEffectNodes[i].stop(); } catch (e) {}
+        try { this.activeEffectNodes[i].disconnect(); } catch (e) {}
+      }
+      this.activeEffectNodes = [];
+      if (this.effectEndTimer) { window.clearTimeout(this.effectEndTimer); this.effectEndTimer = null; }
+      if (this.drumEndTimer) { window.clearTimeout(this.drumEndTimer); this.drumEndTimer = null; }
+      this.effectActive = false;
+      this.updateMusicDuck();
+    },
+
+    beginEffect: function (duration) {
+      var ctx = this.ensureContext();
+      if (!ctx || state.muted) return null;
+      this.stopEffects();
+      var bus = this.ensureEffectBus(ctx);
+      this.effectActive = true;
+      this.updateMusicDuck();
+      var self = this;
+      this.effectEndTimer = window.setTimeout(function () {
+        self.effectActive = false;
+        self.activeEffectNodes = [];
+        self.updateMusicDuck();
+      }, Math.ceil(duration * 1000) + 120);
+      return ctx;
+    },
+
+    addNoise: function (ctx, bus, delay, duration, gainValue, lowPass, highPass) {
+      var source = ctx.createBufferSource();
+      source.buffer = this.createNoiseBuffer(duration);
+      var filter = ctx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.setValueAtTime(lowPass || 1800, ctx.currentTime + delay);
+      filter.Q.setValueAtTime(highPass || 0.7, ctx.currentTime + delay);
+      var gain = ctx.createGain();
+      var start = ctx.currentTime + delay;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, gainValue), start + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      source.connect(filter);
+      filter.connect(gain);
+      gain.connect(bus);
+      source.start(start);
+      source.stop(start + duration + 0.03);
+      this.registerEffectNode(source);
+      return source;
+    },
+
+    addOsc: function (ctx, bus, delay, duration, frequency, endFrequency, type, gainValue) {
+      var osc = ctx.createOscillator();
+      var gain = ctx.createGain();
+      var filter = ctx.createBiquadFilter();
+      var start = ctx.currentTime + delay;
+      osc.type = type || "sawtooth";
+      osc.frequency.setValueAtTime(frequency, start);
+      if (endFrequency) osc.frequency.exponentialRampToValueAtTime(endFrequency, start + duration);
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(type === "sawtooth" ? 1800 : 1200, start);
+      filter.frequency.exponentialRampToValueAtTime(type === "sawtooth" ? 850 : 600, start + duration);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, gainValue), start + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(bus);
+      osc.start(start);
+      osc.stop(start + duration + 0.04);
+      this.registerEffectNode(osc);
+      return osc;
     },
 
     unlock: function () {
@@ -363,7 +511,7 @@
       try {
         if (!this.musicGain) {
           this.musicGain = c.createGain();
-          this.musicGain.connect(c.destination);
+          this.musicGain.connect(this.masterGain || c.destination);
         }
         this.updateMusicDuck();
       } catch (e) {}
@@ -415,7 +563,7 @@
     updateMusicDuck: function () {
       if (!this.musicGain || !this.ctx) return;
       try {
-        var target = (!state.musicOn || state.muted) ? 0.0001 : (state.isSpeaking ? 0.016 : 0.05);
+        var target = (!state.musicOn || state.muted) ? 0.0001 : (state.isSpeaking ? 0.012 : (this.effectActive ? 0.018 : 0.05));
         this.musicGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.08);
       } catch (e) {}
     },
@@ -432,22 +580,139 @@
         gain.gain.setValueAtTime(0.0001, start);
         gain.gain.linearRampToValueAtTime(gainVal || 0.08, start + 0.02);
         gain.gain.exponentialRampToValueAtTime(0.0001, start + duration);
-        osc.connect(gain); gain.connect(c.destination);
+        osc.connect(gain); gain.connect(this.masterGain || c.destination);
         osc.start(start); osc.stop(start + duration + 0.03);
       } catch (e) {}
     },
 
+    playEffect: function (name) {
+      if (state.muted) return;
+      var now = Date.now();
+      if (now - this.lastEffectTime < 180 && this.lastEffectName === name) return;
+      this.lastEffectName = name;
+      this.lastEffectTime = now;
+
+      if (name === "royalFanfare" || name === "victory") return this.playCourtroomFanfare();
+      if (name === "drumRoll" || name === "suspense") return this.playDrumRoll();
+      if (name === "gavel") return this.playGavelImpact();
+      if (name === "comic" || name === "comedySting") return this.playComicReaction();
+      if (name === "lowImpact" || name === "guiltyImpact") return this.playVerdictSting("guilty");
+      if (name === "confirm") return this.playConfirm();
+    },
+
+    playCourtroomFanfare: function () {
+      var ctx = this.beginEffect(2.1);
+      if (!ctx) return;
+      var bus = this.ensureEffectBus(ctx);
+      var notes = [196, 246.94, 293.66, 392, 329.63, 392, 493.88, 587.33];
+      for (var i = 0; i < notes.length; i++) {
+        var delay = i < 4 ? i * 0.13 : 0.58 + (i - 4) * 0.12;
+        this.addOsc(ctx, bus, delay, i === 7 ? 0.72 : 0.28, notes[i] * 0.995, notes[i], "sawtooth", i === 7 ? 0.12 : 0.085);
+        this.addOsc(ctx, bus, delay, i === 7 ? 0.68 : 0.24, notes[i] * 1.505, notes[i] * 1.49, "triangle", 0.055);
+      }
+      this.addOsc(ctx, bus, 0.05, 0.82, 55, 43, "triangle", 0.16);
+      this.addOsc(ctx, bus, 0.62, 1.18, 73.42, 49, "sawtooth", 0.12);
+      this.addNoise(ctx, bus, 0.76, 1.18, 0.095, 5200, 0.55);
+      this.addNoise(ctx, bus, 1.34, 0.62, 0.065, 7200, 0.7);
+    },
+
+    playDrumRoll: function (callback) {
+      var ctx = this.beginEffect(2.55);
+      if (!ctx) { if (callback) callback(); return; }
+      var bus = this.ensureEffectBus(ctx);
+      var beats = 38;
+      for (var i = 0; i < beats; i++) {
+        var progress = i / (beats - 1);
+        var delay = 0.08 + i * (0.115 - progress * 0.07);
+        var gain = 0.018 + progress * 0.085;
+        this.addNoise(ctx, bus, delay, 0.045 + progress * 0.025, gain, 2600 + progress * 1800, 0.85);
+        if (i % 4 === 0) this.addOsc(ctx, bus, delay, 0.09, 145 - progress * 28, 92, "triangle", gain * 0.62);
+      }
+      this.addNoise(ctx, bus, 2.22, 0.34, 0.14, 1200, 0.8);
+      this.addOsc(ctx, bus, 2.22, 0.75, 82, 38, "sine", 0.22);
+      this.addOsc(ctx, bus, 2.25, 0.58, 49, 34, "triangle", 0.18);
+      var self = this;
+      this.drumEndTimer = window.setTimeout(function () {
+        if (callback) callback();
+      }, 2500);
+    },
+
+    playGavelImpact: function () {
+      var ctx = this.beginEffect(1.05);
+      if (!ctx) return;
+      var bus = this.ensureEffectBus(ctx);
+      this.addNoise(ctx, bus, 0, 0.09, 0.26, 2300, 1.35);
+      this.addOsc(ctx, bus, 0.005, 0.32, 118, 58, "triangle", 0.26);
+      this.addOsc(ctx, bus, 0.018, 0.22, 182, 92, "square", 0.075);
+      this.addOsc(ctx, bus, 0.12, 0.26, 96, 52, "triangle", 0.11);
+      if (this.convolver) {
+        var source = ctx.createOscillator();
+        var gain = ctx.createGain();
+        var start = ctx.currentTime + 0.04;
+        source.type = "triangle";
+        source.frequency.setValueAtTime(88, start);
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.09, start + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32);
+        source.connect(gain);
+        gain.connect(this.convolver);
+        source.start(start);
+        source.stop(start + 0.35);
+        this.registerEffectNode(source);
+      }
+    },
+
+    playComicReaction: function () {
+      var ctx = this.beginEffect(1.25);
+      if (!ctx) return;
+      var bus = this.ensureEffectBus(ctx);
+      this.addOsc(ctx, bus, 0, 0.22, 260, 520, "triangle", 0.09);
+      this.addOsc(ctx, bus, 0.12, 0.18, 520, 390, "sawtooth", 0.055);
+      this.addOsc(ctx, bus, 0.26, 0.28, 390, 780, "triangle", 0.075);
+      this.addNoise(ctx, bus, 0.34, 0.12, 0.055, 4200, 0.9);
+      this.addOsc(ctx, bus, 0.48, 0.22, 880, 660, "sine", 0.065);
+      this.addOsc(ctx, bus, 0.72, 0.38, 92, 48, "triangle", 0.14);
+      this.addNoise(ctx, bus, 0.74, 0.08, 0.07, 1800, 1.2);
+    },
+
+    playVerdictSting: function (kind) {
+      var ctx = this.beginEffect(kind === "mercy" ? 2.25 : 2.45);
+      if (!ctx) return;
+      var bus = this.ensureEffectBus(ctx);
+      this.addOsc(ctx, bus, 0, 0.7, 82, 34, "sine", kind === "guilty" ? 0.24 : 0.19);
+      this.addOsc(ctx, bus, 0.025, 0.56, 58, 38, "triangle", 0.15);
+      this.addNoise(ctx, bus, 0, 0.38, 0.15, 950, 0.75);
+
+      if (kind === "mercy") {
+        [392, 493.88, 587.33, 783.99].forEach(function (freq, i) {
+          audio.addOsc(ctx, bus, 0.45 + i * 0.12, i === 3 ? 0.78 : 0.38, freq, freq * 1.01, "triangle", i === 3 ? 0.11 : 0.075);
+        });
+      } else if (kind === "guilty") {
+        [116.54, 155.56, 196, 233.08].forEach(function (freq, i) {
+          audio.addOsc(ctx, bus, 0.48 + i * 0.1, 0.48, freq, freq * 0.96, "sawtooth", i === 3 ? 0.1 : 0.07);
+        });
+      } else {
+        [329.63, 392, 523.25, 659.25, 523.25].forEach(function (freq, i) {
+          audio.addOsc(ctx, bus, 0.42 + i * 0.11, 0.3, freq, freq * 1.03, i % 2 ? "triangle" : "sawtooth", 0.07);
+        });
+      }
+      this.addNoise(ctx, bus, 0.72, 0.7, 0.055, 5200, 0.65);
+    },
+
+    playConfirm: function () {
+      var ctx = this.beginEffect(0.38);
+      if (!ctx) return;
+      var bus = this.ensureEffectBus(ctx);
+      this.addOsc(ctx, bus, 0, 0.11, 523.25, 523.25, "triangle", 0.055);
+      this.addOsc(ctx, bus, 0.09, 0.16, 659.25, 659.25, "triangle", 0.065);
+    },
+
     playGavel: function () {
-      this.playTone(135, 0.14, "triangle", 0.18, 0);
-      this.playTone(92, 0.2, "sine", 0.2, 0.04);
-      this.playTone(142, 0.14, "triangle", 0.16, 0.22);
-      this.playTone(88, 0.22, "sine", 0.18, 0.26);
+      this.playGavelImpact();
     },
 
     playFanfare: function () {
-      this.playTone(392, 0.14, "triangle", 0.08, 0);
-      this.playTone(523.25, 0.16, "triangle", 0.09, 0.12);
-      this.playTone(659.25, 0.28, "triangle", 0.1, 0.24);
+      this.playCourtroomFanfare();
     },
 
     playStamp: function () {
@@ -501,7 +766,7 @@
           g.gain.setValueAtTime(0.0001, now);
           g.gain.linearRampToValueAtTime(0.065, now + 0.02);
           g.gain.exponentialRampToValueAtTime(0.0001, now + 0.1);
-          osc.connect(formant); formant.connect(g); g.connect(ctx.destination);
+          osc.connect(formant); formant.connect(g); g.connect(self.masterGain || ctx.destination);
           osc.start(now); osc.stop(now + 0.11);
         } catch (e) {}
       };
@@ -1244,7 +1509,7 @@
       if (enterBtn) {
         enterBtn.addEventListener("click", function () {
           audio.unlock();
-          audio.playGavel();
+          audio.playEffect("royalFanfare");
           state.stage = "FORM";
           render();
           voiceEngine.speak("judge", "Order in the Abol Tabol Court! State your name and confess your ridiculous everyday crime!");
@@ -1312,7 +1577,7 @@
           state.errorMessage = "";
           state.trial = analyzeCrime(state.defendantName, trimmed);
           state.stage = "ANNOUNCEMENT";
-          audio.playFanfare();
+          audio.playEffect("drumRoll");
           render();
           voiceEngine.speak("announcer", state.trial.narratorAnnouncement);
         });
@@ -1347,7 +1612,7 @@
       var toDef = document.getElementById("to-defence-btn");
       if (toDef) {
         toDef.addEventListener("click", function () {
-          audio.unlock(); audio.playGavel();
+          audio.unlock(); audio.playEffect("confirm");
           state.stage = "DEFENCE";
           render();
           voiceEngine.speak("bailiff", "Your Honour, " + t.defendantName + " requests permission to submit one gloriously weak excuse!");
@@ -1397,19 +1662,27 @@
 
       eachNode(document.querySelectorAll(".defence-option"), function (btn) {
         btn.addEventListener("click", function () {
-          audio.unlock(); audio.playClick();
+          audio.unlock(); audio.playEffect("confirm");
           var id = btn.getAttribute("data-def-id");
           for (var j = 0; j < tr.defences.length; j++) {
             if (tr.defences[j].id === id) { tr.selectedDefence = tr.defences[j]; break; }
           }
           render();
-          if (tr.selectedDefence) voiceEngine.speak("judge", tr.selectedDefence.judgeReaction);
+          if (tr.selectedDefence) {
+            if (tr.selectedDefence.tone === "audacious") {
+              window.setTimeout(function () { audio.playComicReaction(); }, 420);
+            }
+            voiceEngine.speak("judge", tr.selectedDefence.judgeReaction);
+          }
         });
       });
 
       eachNode(document.querySelectorAll(".jury-btn"), function (btn) {
         btn.addEventListener("click", function () {
-          audio.unlock(); audio.playStamp();
+          audio.unlock();
+          eachNode(document.querySelectorAll(".jury-btn"), function (juryButton) {
+            juryButton.disabled = true;
+          });
           var juryChoice = btn.getAttribute("data-jury") || "Double Punishment!";
           var verdict = buildVerdict(tr, juryChoice);
           tr.verdict = verdict;
@@ -1430,9 +1703,18 @@
             timestamp: tr.timestamp
           });
           saveRecords(state.records);
-          state.stage = "VERDICT";
-          render();
-          voiceEngine.speak("judge", verdict.verdictTitle + "! " + verdict.judgeClosing + " Sentence: " + verdict.punishment);
+          audio.playDrumRoll(function () {
+            state.stage = "VERDICT";
+            render();
+            audio.playGavelImpact();
+            window.setTimeout(function () {
+              var kind = verdict.merciful ? "mercy" : (juryChoice === "Double Punishment!" ? "guilty" : "comic");
+              audio.playVerdictSting(kind);
+            }, 180);
+            window.setTimeout(function () {
+              voiceEngine.speak("judge", verdict.verdictTitle + "! " + verdict.judgeClosing + " Sentence: " + verdict.punishment);
+            }, 2400);
+          });
         });
       });
       return;
@@ -1462,7 +1744,7 @@
 
       var certBtn = document.getElementById("view-cert-btn");
       if (certBtn) certBtn.addEventListener("click", function () {
-        audio.unlock(); audio.playFanfare(); state.stage = "CERTIFICATE"; state.copiedCertificate = false; render();
+        audio.unlock(); audio.playEffect("victory"); state.stage = "CERTIFICATE"; state.copiedCertificate = false; render();
       });
       var newBtn = document.getElementById("new-trial-btn");
       if (newBtn) newBtn.addEventListener("click", startNewTrial);
@@ -1510,7 +1792,7 @@
         '</section>';
 
       var dlBtn = document.getElementById("download-cert-btn");
-      if (dlBtn) dlBtn.addEventListener("click", function () { audio.unlock(); audio.playClick(); downloadCertificatePng(ct); });
+      if (dlBtn) dlBtn.addEventListener("click", function () { audio.unlock(); audio.playEffect("victory"); downloadCertificatePng(ct); });
       var cpBtn = document.getElementById("copy-cert-btn");
       if (cpBtn) cpBtn.addEventListener("click", function () {
         audio.unlock(); audio.playClick();
@@ -1616,6 +1898,7 @@
 
   function startNewTrial() {
     audio.unlock(); voiceEngine.stop(); audio.playClick();
+    audio.playEffect("royalFanfare");
     state.activeTab = "COURTROOM";
     state.stage = "FORM";
     state.crimeInput = "";
@@ -1754,6 +2037,7 @@
     var brandBtn = document.getElementById("brand-btn");
     if (brandBtn) brandBtn.addEventListener("click", function () {
       audio.unlock(); voiceEngine.stop(); audio.playClick();
+      audio.playEffect("royalFanfare");
       state.activeTab = "COURTROOM"; state.stage = "ENTRY"; render();
     });
 
@@ -1798,10 +2082,35 @@
     var muteBtn = document.getElementById("mute-btn");
     if (muteBtn) muteBtn.addEventListener("click", function () {
       state.muted = !state.muted;
+      if (audio.ctx && audio.masterGain) {
+        try { audio.masterGain.gain.setTargetAtTime(state.muted ? 0.0001 : state.masterVolume, audio.ctx.currentTime, 0.03); } catch (e) {}
+      }
       if (state.muted) { voiceEngine.stop(); audio.stopMusic(); }
       else { audio.unlock(); if (state.musicOn) audio.startMusic(); audio.playClick(); }
       updateHeaderControls();
     });
+
+    var volumeRange = document.getElementById("volume-range");
+    if (volumeRange) {
+      volumeRange.addEventListener("input", function (e) {
+        audio.setVolume(parseFloat(e.target.value) / 100);
+      });
+    }
+
+    var soundTestBtn = document.getElementById("sound-test-btn");
+    var soundTestSelect = document.getElementById("sound-test-select");
+    if (soundTestBtn && soundTestSelect) {
+      soundTestBtn.addEventListener("click", function () {
+        audio.unlock();
+        var effect = soundTestSelect.value;
+        if (effect === "fanfare") audio.playCourtroomFanfare();
+        else if (effect === "drum") audio.playDrumRoll();
+        else if (effect === "gavel") audio.playGavelImpact();
+        else if (effect === "comic") audio.playComicReaction();
+        else if (effect === "guilty") audio.playVerdictSting("guilty");
+        else if (effect === "mercy") audio.playVerdictSting("mercy");
+      });
+    }
 
     render();
   }

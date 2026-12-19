@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=JetBrains+Mono:wght@500;700&family=Noto+Serif+Bengali:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style (1).css" />
 </head>
 <body>
   <div class="aura-backdrop" aria-hidden="true">
@@ -32,6 +32,22 @@
           <button type="button" id="voice-btn" class="ctrl-btn" aria-pressed="true">AI Voice: On</button>
           <button type="button" id="bengali-voice-btn" class="ctrl-btn" aria-pressed="true">বাংলা কণ্ঠ: চালু</button>
           <button type="button" id="mute-btn" class="ctrl-btn" aria-pressed="false">Audio On</button>
+          <label class="volume-control" for="volume-range">
+            <span>Volume</span>
+            <input type="range" id="volume-range" min="0" max="100" value="65" aria-label="Master volume" />
+          </label>
+          <label class="sound-test-control" for="sound-test-select">
+            <span>Sound Test</span>
+            <select id="sound-test-select" aria-label="Choose sound effect">
+              <option value="fanfare">Royal Fanfare</option>
+              <option value="drum">Drum Roll</option>
+              <option value="gavel">Gavel</option>
+              <option value="comic">Comic Reaction</option>
+              <option value="guilty">Guilty Sting</option>
+              <option value="mercy">Mercy Sting</option>
+            </select>
+            <button type="button" id="sound-test-btn" class="ctrl-btn">Play</button>
+          </label>
         </div>
         <button type="button" id="new-trial-top-btn" class="btn-cta-top">New Trial</button>
       </div>
@@ -47,6 +63,6 @@
     </div>
   </footer>
 
-  <script src="function.js" defer></script>
+  <script src="function (1).js" defer></script>
 </body>
 </html>
